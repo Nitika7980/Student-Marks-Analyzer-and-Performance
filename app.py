@@ -1,8 +1,5 @@
 import streamlit as st
-import sqlite3
-import os
-import hashlib
-import secrets
+from supabase import create_client
 
 st.set_page_config(
     page_title="Student Marks and Performance Analyzer",
@@ -10,138 +7,126 @@ st.set_page_config(
     layout="centered"
 )
 
-# The database file is created automatically beside this app.
-DB_FILE = "student_marks_analyzer.db"
+# Add these two values to Streamlit Secrets before running the app.
+# SUPABASE_URL = "https://your-project-id.supabase.co"
+# SUPABASE_KEY = "your-publishable-key"
 
 
-def get_connection():
-    return sqlite3.connect(DB_FILE)
+def get_supabase_client():
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
 
 
-def create_tables():
-    with get_connection() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS teachers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                salt TEXT NOT NULL,
-                password_hash TEXT NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS student_records (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                teacher_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                roll_number TEXT NOT NULL,
-                dsa INTEGER NOT NULL,
-                ade INTEGER NOT NULL,
-                economics INTEGER NOT NULL,
-                computer_organization INTEGER NOT NULL,
-                discrete_mathematics INTEGER NOT NULL,
-                it_workshop INTEGER NOT NULL,
-                total INTEGER NOT NULL,
-                percentage REAL NOT NULL,
-                average REAL NOT NULL,
-                grade TEXT NOT NULL,
-                result TEXT NOT NULL,
-                FOREIGN KEY (teacher_id) REFERENCES teachers(id)
-            )
-        """)
+def restore_auth_session(client):
+    access_token = st.session_state.get("access_token")
+    refresh_token = st.session_state.get("refresh_token")
+
+    if access_token and refresh_token:
+        try:
+            response = client.auth.set_session(access_token, refresh_token)
+            if response.session:
+                st.session_state.access_token = response.session.access_token
+                st.session_state.refresh_token = response.session.refresh_token
+                return True
+        except Exception:
+            pass
+
+    st.session_state.pop("access_token", None)
+    st.session_state.pop("refresh_token", None)
+    st.session_state.pop("user", None)
+    return False
 
 
-def hash_password(password, salt):
-    return hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        bytes.fromhex(salt),
-        200_000
-    ).hex()
+def register_user(client, name, email, password):
+    return client.auth.sign_up({
+        "email": email.strip().casefold(),
+        "password": password,
+        "options": {"data": {"name": name.strip()}}
+    })
 
 
-def register_teacher(name, email, password):
-    salt = secrets.token_hex(16)
-    password_hash = hash_password(password, salt)
-
-    try:
-        with get_connection() as conn:
-            conn.execute(
-                "INSERT INTO teachers (name, email, salt, password_hash) VALUES (?, ?, ?, ?)",
-                (name.strip(), email.strip().casefold(), salt, password_hash)
-            )
-        return True
-    except sqlite3.IntegrityError:
-        return False
+def sign_in_user(client, email, password):
+    return client.auth.sign_in_with_password({
+        "email": email.strip().casefold(),
+        "password": password
+    })
 
 
-def authenticate_teacher(email, password):
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT id, name, salt, password_hash FROM teachers WHERE email = ?",
-            (email.strip().casefold(),)
-        ).fetchone()
-
-    if row is None:
-        return None
-
-    teacher_id, name, salt, stored_hash = row
-    entered_hash = hash_password(password, salt)
-
-    if secrets.compare_digest(entered_hash, stored_hash):
-        return {"id": teacher_id, "name": name, "email": email.strip().casefold()}
-
-    return None
-
-
-def save_student_record(teacher_id, record):
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO student_records (
-                teacher_id, name, roll_number, dsa, ade, economics,
-                computer_organization, discrete_mathematics, it_workshop,
-                total, percentage, average, grade, result
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            teacher_id,
-            record["Name"],
-            record["Roll Number"],
-            record["Data Structures and Algorithms"],
-            record["Analog and Digital Electronics"],
-            record["Economics for Engineers"],
-            record["Computer Organization"],
-            record["Discrete Mathematics"],
-            record["IT WORKSHOP"],
-            record["Total"],
-            record["Percentage"],
-            record["Average"],
-            record["Grade"],
-            record["Result"]
-        ))
+def save_student_record(client, user_id, record):
+    data = {
+        "user_id": user_id,
+        "name": record["Name"],
+        "roll_number": record["Roll Number"],
+        "dsa": record["Data Structures and Algorithms"],
+        "ade": record["Analog and Digital Electronics"],
+        "economics": record["Economics for Engineers"],
+        "computer_organization": record["Computer Organization"],
+        "discrete_mathematics": record["Discrete Mathematics"],
+        "it_workshop": record["IT WORKSHOP"],
+        "total": record["Total"],
+        "percentage": record["Percentage"],
+        "average": record["Average"],
+        "grade": record["Grade"],
+        "result": record["Result"]
+    }
+    client.table("student_records").insert(data).execute()
 
 
-def search_student(teacher_id, search_value):
-    search_value = search_value.strip()
-    with get_connection() as conn:
-        return conn.execute("""
-            SELECT name, roll_number, percentage, grade, result
-            FROM student_records
-            WHERE teacher_id = ?
-              AND (LOWER(name) = LOWER(?) OR roll_number = ?)
-            ORDER BY id DESC
-        """, (teacher_id, search_value, search_value)).fetchall()
+def search_student(client, user_id, search_value):
+    value = search_value.strip()
+
+    # RLS protects the records, and this filter also limits the query
+    # to the signed-in user's own records.
+    by_name = (
+        client.table("student_records")
+        .select("id, name, roll_number, percentage, grade, result")
+        .eq("user_id", user_id)
+        .ilike("name", value)
+        .order("id", desc=True)
+        .execute()
+    )
+
+    by_roll = (
+        client.table("student_records")
+        .select("id, name, roll_number, percentage, grade, result")
+        .eq("user_id", user_id)
+        .eq("roll_number", value)
+        .order("id", desc=True)
+        .execute()
+    )
+
+    # Combine results without showing a record twice.
+    combined = {}
+    for item in (by_name.data or []) + (by_roll.data or []):
+        combined[item["id"]] = item
+
+    return sorted(combined.values(), key=lambda item: item["id"], reverse=True)
 
 
-create_tables()
+# Connect to Supabase
+try:
+    supabase = get_supabase_client()
+except Exception:
+    st.error(
+        "Supabase connection settings are missing. Add SUPABASE_URL and "
+        "SUPABASE_KEY in Streamlit Secrets, then restart the app."
+    )
+    st.stop()
 
-if "teacher" not in st.session_state:
-    st.session_state.teacher = None
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+if st.session_state.user is not None:
+    if not restore_auth_session(supabase):
+        st.session_state.user = None
+
 
 st.title("🎓 Student Marks and Performance Analyzer")
 st.write("Calculate, save and search student academic records.")
 
-# ---------------- LOGIN / REGISTRATION ----------------
-if st.session_state.teacher is None:
+# ---------------- SIGN IN / REGISTRATION ----------------
+if st.session_state.user is None:
     st.subheader("Welcome!")
 
     page = st.radio(
@@ -151,17 +136,17 @@ if st.session_state.teacher is None:
     )
 
     if page == "Register":
-        st.subheader("Create An Account")
+        st.subheader("Create a User Account")
 
         with st.form("register_form"):
-            teacher_name = st.text_input("User Name")
+            user_name = st.text_input("User Name")
             email = st.text_input("Email Address")
             password = st.text_input("Create Password", type="password")
             confirm_password = st.text_input("Confirm Password", type="password")
             register_clicked = st.form_submit_button("Register")
 
         if register_clicked:
-            if not teacher_name.strip() or not email.strip() or not password:
+            if not user_name.strip() or not email.strip() or not password:
                 st.error("Please fill in all the fields.")
             elif "@" not in email or "." not in email:
                 st.error("Please enter a valid email address.")
@@ -169,13 +154,31 @@ if st.session_state.teacher is None:
                 st.error("Password must contain at least 8 characters.")
             elif password != confirm_password:
                 st.error("Passwords do not match.")
-            elif register_teacher(teacher_name, email, password):
-                st.success("Account created successfully! Please sign in.")
             else:
-                st.error("An account with this email already exists.")
+                try:
+                    response = register_user(supabase, user_name, email, password)
+                    if response.user and response.session:
+                        st.session_state.user = {
+                            "id": response.user.id,
+                            "name": user_name.strip(),
+                            "email": email.strip().casefold()
+                        }
+                        st.session_state.access_token = response.session.access_token
+                        st.session_state.refresh_token = response.session.refresh_token
+                        st.success("Account created successfully!")
+                        st.rerun()
+                    elif response.user:
+                        st.success(
+                            "Account created! Check your email for a confirmation "
+                            "link, then return here and sign in."
+                        )
+                    else:
+                        st.error("Account could not be created. Please try again.")
+                except Exception as error:
+                    st.error(f"Registration failed: {error}")
 
     else:
-        st.subheader("User Sign In ")
+        st.subheader("User Sign In")
 
         with st.form("signin_form"):
             email = st.text_input("Email Address")
@@ -183,25 +186,46 @@ if st.session_state.teacher is None:
             signin_clicked = st.form_submit_button("Sign In")
 
         if signin_clicked:
-            teacher = authenticate_teacher(email, password)
-            if teacher:
-                st.session_state.teacher = teacher
-                st.rerun()
+            if not email.strip() or not password:
+                st.error("Please enter your email and password.")
             else:
-                st.error("Incorrect email or password. Please try again.")
+                try:
+                    response = sign_in_user(supabase, email, password)
+                    user = response.user
+                    session = response.session
 
-# ---------------- TEACHER DASHBOARD ----------------
+                    if user and session:
+                        metadata = user.user_metadata or {}
+                        display_name = metadata.get("name") or email.split("@")[0]
+                        st.session_state.user = {
+                            "id": user.id,
+                            "name": display_name,
+                            "email": email.strip().casefold()
+                        }
+                        st.session_state.access_token = session.access_token
+                        st.session_state.refresh_token = session.refresh_token
+                        st.rerun()
+                    else:
+                        st.error("Sign in was not successful. Please try again.")
+                except Exception:
+                    st.error("Incorrect email or password. Please try again.")
+
+# ---------------- USER DASHBOARD ----------------
 else:
-    teacher = st.session_state.teacher
+    user = st.session_state.user
 
     top_left, top_right = st.columns([3, 1])
     with top_left:
-        st.subheader(f"Welcome, {teacher['name']}!")
-        st.caption(teacher["email"])
+        st.subheader(f"Welcome, {user['name']}!")
+        st.caption(user["email"])
     with top_right:
         if st.button("Sign Out"):
-            st.session_state.teacher = None
-            st.session_state.pop("new_record", None)
+            try:
+                supabase.auth.sign_out()
+            except Exception:
+                pass
+            for key in ("user", "access_token", "refresh_token", "new_record", "record_saved"):
+                st.session_state.pop(key, None)
             st.rerun()
 
     st.write("Use the options below to manage student performance.")
@@ -219,19 +243,22 @@ else:
             if not search_value.strip():
                 st.warning("Please enter a student name or roll number.")
             else:
-                matches = search_student(teacher["id"], search_value)
+                try:
+                    matches = search_student(supabase, user["id"], search_value)
 
-                if matches:
-                    for record in matches:
-                        st.success("Student Found!")
-                        st.write("Name:", record[0])
-                        st.write("Roll Number:", record[1])
-                        st.write("Percentage:", record[2], "%")
-                        st.write("Grade:", record[3])
-                        st.write("Result:", record[4])
-                        st.divider()
-                else:
-                    st.warning("No matching student found in your records.")
+                    if matches:
+                        for record in matches:
+                            st.success("Student Found!")
+                            st.write("Name:", record["name"])
+                            st.write("Roll Number:", record["roll_number"])
+                            st.write("Percentage:", record["percentage"], "%")
+                            st.write("Grade:", record["grade"])
+                            st.write("Result:", record["result"])
+                            st.divider()
+                    else:
+                        st.warning("No matching student found in your records.")
+                except Exception as error:
+                    st.error(f"Search failed: {error}")
 
     elif option == "Calculate New Result":
         st.subheader("Calculate Student Result")
@@ -305,8 +332,11 @@ else:
 
             if not st.session_state.get("record_saved", False):
                 if st.button("Save Record"):
-                    save_student_record(teacher["id"], record)
-                    st.session_state.record_saved = True
-                    st.success("Student record saved successfully!")
+                    try:
+                        save_student_record(supabase, user["id"], record)
+                        st.session_state.record_saved = True
+                        st.success("Student record saved successfully!")
+                    except Exception as error:
+                        st.error(f"Could not save the record: {error}")
             else:
                 st.success("Student record already saved!")
